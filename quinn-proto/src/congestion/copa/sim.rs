@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use super::{Copa, CopaConfig};
 use crate::congestion::{Controller, ControllerFactory};
+use crate::congestion::copa_auto_v3::{CopaAutoV3, CopaAutoV3Config};
 use crate::connection::RttEstimator;
 use crate::packet::SpaceId;
 use crate::{Duration, Instant};
@@ -77,6 +78,7 @@ impl Link {
 
 pub(super) enum Source {
     Copa(Box<Copa>),
+    CopaAutoV3(Box<CopaAutoV3>),
     Other(Box<dyn Controller>),
     /// Unresponsive constant bit rate traffic (bits per second), on and off periods
     Cbr {
@@ -95,6 +97,18 @@ impl Source {
         Self::Copa(Box::new(Copa::new(Arc::new(config), now, MTU as u16)))
     }
 
+    pub(super) fn copa_auto_v3(config: CopaAutoV3Config) -> Self {
+        Self::copa_auto_v3_at(config, Instant::now())
+    }
+
+    fn copa_auto_v3_at(config: CopaAutoV3Config, now: Instant) -> Self {
+        Self::CopaAutoV3(Box::new(CopaAutoV3::new(
+            Arc::new(config),
+            now,
+            MTU as u16,
+        )))
+    }
+
     pub(super) fn other(factory: impl ControllerFactory + 'static) -> Self {
         Self::Other(Arc::new(factory).build(Instant::now(), MTU as u16))
     }
@@ -102,6 +116,7 @@ impl Source {
     fn cc(&mut self) -> Option<&mut dyn Controller> {
         match self {
             Self::Copa(c) => Some(&mut **c),
+            Self::CopaAutoV3(c) => Some(&mut **c),
             Self::Other(c) => Some(&mut **c),
             Self::Cbr { .. } => None,
         }
@@ -110,6 +125,13 @@ impl Source {
     pub(super) fn as_copa(&self) -> Option<&Copa> {
         match self {
             Self::Copa(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    pub(super) fn as_copa_v3(&self) -> Option<&CopaAutoV3> {
+        match self {
+            Self::CopaAutoV3(c) => Some(c),
             _ => None,
         }
     }
@@ -540,6 +562,7 @@ impl Sim {
             sender.sent.insert(pn, (now, MTU, slices));
             let gap = Duration::from_secs_f64(MTU as f64 / rate.max(1.0));
             sender.next_send = Some(sender.next_send.map_or(now, |n| n.max(now)) + gap);
+            cc.on_packet_sent(now, MTU as u16, pn, SpaceId::Data);
             cc.on_sent(now, MTU, pn);
             if is_workload && sender.app_limited {
                 cc.on_app_limited(sender.in_flight);
@@ -713,11 +736,22 @@ impl Sim {
         s.rtt = Some(rtt);
         s.loss_run_start = None;
         s.max_window = s.max_window.max(cc.window());
-        if let (true, Some(c)) = (measuring, self.flows[i].source.as_copa()) {
-            s.dq_sum += c.queueing_delay().as_secs_f64();
-            s.delta_sum += c.delta();
-            s.competitive_n += u64::from(c.is_competitive());
-            s.acks_n += 1;
+        if measuring {
+            match &self.flows[i].source {
+                Source::Copa(c) => {
+                    s.dq_sum += c.queueing_delay().as_secs_f64();
+                    s.delta_sum += c.delta();
+                    s.competitive_n += u64::from(c.is_competitive());
+                    s.acks_n += 1;
+                }
+                Source::CopaAutoV3(c) => {
+                    s.dq_sum += c.queueing_delay().as_secs_f64();
+                    s.delta_sum += c.delta();
+                    s.competitive_n += u64::from(c.is_competitive());
+                    s.acks_n += 1;
+                }
+                _ => {}
+            }
         }
         self.try_send(i);
     }
@@ -741,6 +775,7 @@ impl Sim {
             s.persistent += 1;
         }
         let cc = self.flows[i].source.cc().unwrap();
+        cc.on_packet_lost(size as u16, pn, SpaceId::Data, now);
         cc.on_congestion_event(now, sent, persistent, false, size, pn, SpaceId::Data);
         self.try_send(i);
     }
@@ -766,12 +801,12 @@ pub(super) fn workload_flow(source: Source, workload: Vec<(Duration, u64)>) -> F
     }
 }
 
-/// A copa-auto(-NC) configuration whose probes are aligned on `epoch`
-pub(super) fn copa_auto(epoch: Instant, mode_switching: bool) -> CopaConfig {
-    let mut auto = super::CopaAutoConfig::default();
-    auto.probe_epoch(Some(epoch));
-    let mut config = CopaConfig::copa_auto();
-    config.adaptive(Some(auto)).mode_switching(mode_switching);
+/// A copa-auto-v3(-NC) configuration whose probes are aligned on `epoch`
+pub(super) fn copa_auto_v3(epoch: Instant, mode_switching: bool) -> CopaAutoV3Config {
+    let mut config = CopaAutoV3Config::default();
+    config
+        .probe_epoch(Some(epoch))
+        .mode_switching(mode_switching);
     config
 }
 
@@ -779,5 +814,10 @@ impl Sim {
     /// Replace flow `i` by a Copa whose clock starts at the simulation start
     pub(super) fn set_copa(&mut self, i: usize, config: CopaConfig) {
         self.flows[i].source = Source::copa_at(config, self.t0);
+    }
+
+    /// Replace flow `i` by a CopaAutoV3 whose clock starts at the simulation start
+    pub(super) fn set_copa_v3(&mut self, i: usize, config: CopaAutoV3Config) {
+        self.flows[i].source = Source::copa_auto_v3_at(config, self.t0);
     }
 }

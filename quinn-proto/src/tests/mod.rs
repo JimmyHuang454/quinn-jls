@@ -5344,19 +5344,25 @@ fn qlog_packet_lost_trigger() {
 /// processing, the controller-chosen pacing rate and flow control all work together
 #[test]
 fn copa_bulk_transfer() {
-    use crate::congestion::CopaConfig;
+    use crate::congestion::{ControllerFactory, CopaAutoV3Config, CopaConfig};
 
     let _guard = subscribe();
     const LEN: usize = 512 * 1024;
     let data = vec![42u8; LEN];
-    for (name, config) in [
-        ("copa", CopaConfig::default()),
-        ("copa-nc", CopaConfig::copa_nc()),
-        ("copa-auto", CopaConfig::copa_auto()),
-        ("copa-auto-nc", CopaConfig::copa_auto_nc()),
-    ] {
+    let configs: [(&str, Arc<dyn ControllerFactory + Send + Sync>); 6] = [
+        ("copa", Arc::new(CopaConfig::default())),
+        ("copa-nc", Arc::new(CopaConfig::copa_nc())),
+        ("copa-auto-v3", Arc::new(CopaAutoV3Config::default())),
+        (
+            "copa-auto-v3-nc",
+            Arc::new(CopaAutoV3Config::copa_auto_v3_nc()),
+        ),
+        ("copa-auto-v3a", Arc::new(CopaAutoV3Config::copa_auto_v3a())),
+        ("copa-auto-v3b", Arc::new(CopaAutoV3Config::copa_auto_v3b())),
+    ];
+    for (name, config) in configs {
         let mut transport = TransportConfig::default();
-        transport.congestion_controller_factory(Arc::new(config));
+        transport.congestion_controller_factory(config);
         let mut client_config = client_config();
         client_config.transport_config(Arc::new(transport));
 

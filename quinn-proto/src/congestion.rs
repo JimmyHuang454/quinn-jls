@@ -10,6 +10,7 @@ mod bbr1;
 mod bbr2;
 mod bbr3;
 mod copa;
+mod copa_auto_v3;
 mod cubic;
 mod new_reno;
 
@@ -20,7 +21,10 @@ pub type Bbr = Bbr1;
 pub type BbrConfig = Bbr1Config;
 pub use bbr2::{Bbr2, Bbr2Config, BbrBwLoReductionStrategy, BbrParams};
 pub use bbr3::{Bbr3, Bbr3Config};
-pub use copa::{Copa, CopaAutoConfig, CopaAutoEstimate, CopaConfig, CopaVelocity};
+pub use copa::{Copa, CopaConfig, CopaVelocity};
+pub use copa_auto_v3::{
+    CopaAutoV3, CopaAutoV3Config, CopaAutoV3Estimate, CopaAutoV3Phase, CopaAutoV3Variant,
+};
 pub use cubic::{Cubic, CubicConfig};
 pub use new_reno::{NewReno, NewRenoConfig};
 

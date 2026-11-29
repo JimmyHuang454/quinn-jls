@@ -59,20 +59,14 @@ pub struct CommonOpt {
     /// Congestion algorithm to use
     #[clap(long = "congestion")]
     pub cong_alg: Option<CongestionAlgorithm>,
-    /// Fixed jitter floor for copa-auto in ms (< 0 probes online, 0 fixes j=0, > 0 fixes j)
+    /// Fixed jitter floor for copa-auto-v3 in ms (< 0 probes online, 0 fixes j=0, > 0 fixes j)
     #[clap(
         long = "copa-jitter-ms",
         default_value_t = -1.0,
         allow_hyphen_values = true
     )]
     pub copa_jitter_ms: f64,
-    /// Enable on-demand queue drains for copa-auto
-    #[clap(long = "copa-drain", default_value_t = true, action = clap::ArgAction::Set)]
-    pub copa_drain: bool,
-    /// Use gentle 0.5*BDP aligned jitter probes for copa-auto instead of delta_max collapses
-    #[clap(long = "copa-gentle-probe", default_value_t = true, action = clap::ArgAction::Set)]
-    pub copa_gentle_probe: bool,
-    /// Preference theta of copa-auto between throughput and delay, within [0.01, 0.99]: 0.5
+    /// Preference theta of copa-auto-v3 between throughput and delay, within [0.01, 0.995]: 0.5
     /// maximizes power, lower values favor delay, higher values favor throughput
     #[clap(long = "copa-tradeoff", default_value_t = 0.5)]
     pub copa_tradeoff: f64,
@@ -126,12 +120,9 @@ impl CommonOpt {
         }
 
         if let Some(cong_alg) = self.cong_alg {
-            transport.congestion_controller_factory(cong_alg.build_with_tradeoff(
-                self.copa_jitter_ms,
-                self.copa_drain,
-                self.copa_gentle_probe,
-                self.copa_tradeoff,
-            ));
+            transport.congestion_controller_factory(
+                cong_alg.build_with_copa_options(self.copa_jitter_ms, self.copa_tradeoff),
+            );
         }
 
         if let Some(stream_receive_window) = self.stream_receive_window {
@@ -238,42 +229,35 @@ pub enum CongestionAlgorithm {
     Copa,
     /// Copa with the competitive mode off
     CopaNc,
-    /// Copa with delta chosen online, competitive mode on
-    CopaAuto,
-    /// Copa with delta chosen online, competitive mode off
-    CopaAutoNc,
+    /// Copa-Auto v3 (Hybrid), competitive mode on
+    CopaAutoV3,
+    /// Copa-Auto v3 (Hybrid), competitive mode off
+    CopaAutoV3Nc,
+    /// Copa-Auto v3a (Scheme A unbiased-mean ProbeBW), competitive mode on
+    CopaAutoV3a,
+    /// Copa-Auto v3a (Scheme A unbiased-mean ProbeBW), competitive mode off
+    CopaAutoV3aNc,
+    /// Copa-Auto v3b (Scheme B passive multi-scale Queue-Diffusion), competitive mode on
+    CopaAutoV3b,
+    /// Copa-Auto v3b (Scheme B passive multi-scale Queue-Diffusion), competitive mode off
+    CopaAutoV3bNc,
 }
 
 impl CongestionAlgorithm {
     pub fn build(self) -> Arc<dyn ControllerFactory + Send + Sync + 'static> {
-        self.build_with(-1.0, true)
+        self.build_with_copa_options(-1.0, 0.5)
     }
 
-    pub fn build_with(
+    /// Build a controller factory with `copa-auto-v3` jitter floor and throughput/delay tradeoff
+    pub fn build_with_copa_options(
         self,
         copa_jitter_ms: f64,
-        copa_drain: bool,
-    ) -> Arc<dyn ControllerFactory + Send + Sync + 'static> {
-        self.build_with_options(copa_jitter_ms, copa_drain, true)
-    }
-
-    pub fn build_with_options(
-        self,
-        copa_jitter_ms: f64,
-        copa_drain: bool,
-        copa_gentle_probe: bool,
-    ) -> Arc<dyn ControllerFactory + Send + Sync + 'static> {
-        self.build_with_tradeoff(copa_jitter_ms, copa_drain, copa_gentle_probe, 0.5)
-    }
-
-    /// Like `build_with_options`, with the throughput/delay preference `theta` of copa-auto
-    pub fn build_with_tradeoff(
-        self,
-        copa_jitter_ms: f64,
-        copa_drain: bool,
-        copa_gentle_probe: bool,
         copa_tradeoff: f64,
     ) -> Arc<dyn ControllerFactory + Send + Sync + 'static> {
+        let v3 = |mut cfg: congestion::CopaAutoV3Config| {
+            cfg.jitter_floor_ms(copa_jitter_ms).tradeoff(copa_tradeoff);
+            Arc::new(cfg) as Arc<dyn ControllerFactory + Send + Sync + 'static>
+        };
         match self {
             Self::Cubic => Arc::new(congestion::CubicConfig::default()),
             Self::Bbr1 => Arc::new(congestion::Bbr1Config::default()),
@@ -282,26 +266,12 @@ impl CongestionAlgorithm {
             Self::NewReno => Arc::new(congestion::NewRenoConfig::default()),
             Self::Copa => Arc::new(congestion::CopaConfig::default()),
             Self::CopaNc => Arc::new(congestion::CopaConfig::copa_nc()),
-            Self::CopaAuto => {
-                let mut auto = congestion::CopaAutoConfig::default();
-                auto.jitter_floor_ms(copa_jitter_ms)
-                    .drain_enabled(copa_drain)
-                    .gentle_probe(copa_gentle_probe)
-                    .tradeoff(copa_tradeoff);
-                let mut cfg = congestion::CopaConfig::copa_auto();
-                cfg.adaptive(Some(auto));
-                Arc::new(cfg)
-            }
-            Self::CopaAutoNc => {
-                let mut auto = congestion::CopaAutoConfig::default();
-                auto.jitter_floor_ms(copa_jitter_ms)
-                    .drain_enabled(copa_drain)
-                    .gentle_probe(copa_gentle_probe)
-                    .tradeoff(copa_tradeoff);
-                let mut cfg = congestion::CopaConfig::copa_auto_nc();
-                cfg.adaptive(Some(auto));
-                Arc::new(cfg)
-            }
+            Self::CopaAutoV3 => v3(congestion::CopaAutoV3Config::default()),
+            Self::CopaAutoV3Nc => v3(congestion::CopaAutoV3Config::copa_auto_v3_nc()),
+            Self::CopaAutoV3a => v3(congestion::CopaAutoV3Config::copa_auto_v3a()),
+            Self::CopaAutoV3aNc => v3(congestion::CopaAutoV3Config::copa_auto_v3a_nc()),
+            Self::CopaAutoV3b => v3(congestion::CopaAutoV3Config::copa_auto_v3b()),
+            Self::CopaAutoV3bNc => v3(congestion::CopaAutoV3Config::copa_auto_v3b_nc()),
         }
     }
 }
@@ -317,28 +287,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_copa_auto_options() {
+    fn parses_copa_auto_v3_options() {
         let opt = CommonOpt::try_parse_from([
             "perf",
             "--congestion",
-            "copa-auto",
+            "copa-auto-v3",
             "--copa-jitter-ms",
             "-1",
         ])
         .unwrap();
         assert_eq!(opt.copa_jitter_ms, -1.0);
-        assert!(opt.copa_drain);
-        assert!(opt.copa_gentle_probe);
         assert!(opt.send_fairness);
 
         let opt = CommonOpt::try_parse_from([
             "perf",
             "--congestion",
-            "copa-auto-nc",
+            "copa-auto-v3-nc",
             "--copa-jitter-ms",
             "10",
-            "--copa-drain=false",
-            "--copa-gentle-probe=false",
             "--copa-tradeoff",
             "0.98",
             "--send-fairness",
@@ -346,8 +312,6 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(opt.copa_jitter_ms, 10.0);
-        assert!(!opt.copa_drain);
-        assert!(!opt.copa_gentle_probe);
         assert_eq!(opt.copa_tradeoff, 0.98);
         assert!(!opt.send_fairness);
         opt.build_transport_config(
@@ -355,5 +319,19 @@ mod tests {
             "test",
         )
         .unwrap();
+
+        for alg in [
+            "copa-auto-v3a",
+            "copa-auto-v3a-nc",
+            "copa-auto-v3b",
+            "copa-auto-v3b-nc",
+        ] {
+            let opt = CommonOpt::try_parse_from(["perf", "--congestion", alg]).unwrap();
+            opt.build_transport_config(
+                #[cfg(feature = "qlog")]
+                "test",
+            )
+            .unwrap();
+        }
     }
 }

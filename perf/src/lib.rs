@@ -241,6 +241,10 @@ pub enum CongestionAlgorithm {
     CopaAutoV3b,
     /// Copa-Auto v3b (Scheme B passive multi-scale Queue-Diffusion), competitive mode off
     CopaAutoV3bNc,
+    /// Copa-Auto v4, competitive mode on
+    CopaAutoV4,
+    /// Copa-Auto v4, competitive mode off
+    CopaAutoV4Nc,
 }
 
 impl CongestionAlgorithm {
@@ -248,13 +252,17 @@ impl CongestionAlgorithm {
         self.build_with_copa_options(-1.0, 0.5)
     }
 
-    /// Build a controller factory with `copa-auto-v3` jitter floor and throughput/delay tradeoff
+    /// Build a controller factory with `copa-auto` jitter floor and throughput/delay tradeoff
     pub fn build_with_copa_options(
         self,
         copa_jitter_ms: f64,
         copa_tradeoff: f64,
     ) -> Arc<dyn ControllerFactory + Send + Sync + 'static> {
         let v3 = |mut cfg: congestion::CopaAutoV3Config| {
+            cfg.jitter_floor_ms(copa_jitter_ms).tradeoff(copa_tradeoff);
+            Arc::new(cfg) as Arc<dyn ControllerFactory + Send + Sync + 'static>
+        };
+        let v4 = |mut cfg: congestion::CopaAutoV4Config| {
             cfg.jitter_floor_ms(copa_jitter_ms).tradeoff(copa_tradeoff);
             Arc::new(cfg) as Arc<dyn ControllerFactory + Send + Sync + 'static>
         };
@@ -272,6 +280,8 @@ impl CongestionAlgorithm {
             Self::CopaAutoV3aNc => v3(congestion::CopaAutoV3Config::copa_auto_v3a_nc()),
             Self::CopaAutoV3b => v3(congestion::CopaAutoV3Config::copa_auto_v3b()),
             Self::CopaAutoV3bNc => v3(congestion::CopaAutoV3Config::copa_auto_v3b_nc()),
+            Self::CopaAutoV4 => v4(congestion::CopaAutoV4Config::default()),
+            Self::CopaAutoV4Nc => v4(congestion::CopaAutoV4Config::copa_auto_v4_nc()),
         }
     }
 }
@@ -325,6 +335,8 @@ mod tests {
             "copa-auto-v3a-nc",
             "copa-auto-v3b",
             "copa-auto-v3b-nc",
+            "copa-auto-v4",
+            "copa-auto-v4-nc",
         ] {
             let opt = CommonOpt::try_parse_from(["perf", "--congestion", alg]).unwrap();
             opt.build_transport_config(

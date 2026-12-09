@@ -12,6 +12,7 @@ mod bbr3;
 mod copa;
 mod copa_auto_v3;
 mod copa_auto_v4;
+mod copa_auto_v5;
 mod cubic;
 mod new_reno;
 
@@ -27,6 +28,7 @@ pub use copa_auto_v3::{
     CopaAutoV3, CopaAutoV3Config, CopaAutoV3Estimate, CopaAutoV3Phase, CopaAutoV3Variant,
 };
 pub use copa_auto_v4::{CopaAutoV4, CopaAutoV4Config, CopaAutoV4Estimate, CopaAutoV4Phase};
+pub use copa_auto_v5::{CopaAutoV5, CopaAutoV5Config, CopaAutoV5Estimate, CopaAutoV5Phase};
 pub use cubic::{Cubic, CubicConfig};
 pub use new_reno::{NewReno, NewRenoConfig};
 

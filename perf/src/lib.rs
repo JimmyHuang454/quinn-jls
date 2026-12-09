@@ -59,14 +59,14 @@ pub struct CommonOpt {
     /// Congestion algorithm to use
     #[clap(long = "congestion")]
     pub cong_alg: Option<CongestionAlgorithm>,
-    /// Fixed jitter floor for copa-auto-v3 in ms (< 0 probes online, 0 fixes j=0, > 0 fixes j)
+    /// Fixed jitter floor for copa-auto (v3/v4/v5) in ms (< 0 probes online, 0 fixes j=0, > 0 fixes j)
     #[clap(
         long = "copa-jitter-ms",
         default_value_t = -1.0,
         allow_hyphen_values = true
     )]
     pub copa_jitter_ms: f64,
-    /// Preference theta of copa-auto-v3 between throughput and delay, within [0.01, 0.995]: 0.5
+    /// Preference theta of copa-auto (v3/v4/v5) between throughput and delay, within [0.01, 0.995]: 0.5
     /// maximizes power, lower values favor delay, higher values favor throughput
     #[clap(long = "copa-tradeoff", default_value_t = 0.5)]
     pub copa_tradeoff: f64,
@@ -245,6 +245,10 @@ pub enum CongestionAlgorithm {
     CopaAutoV4,
     /// Copa-Auto v4, competitive mode off
     CopaAutoV4Nc,
+    /// Copa-Auto v5, competitive mode on
+    CopaAutoV5,
+    /// Copa-Auto v5, competitive mode off
+    CopaAutoV5Nc,
 }
 
 impl CongestionAlgorithm {
@@ -266,6 +270,10 @@ impl CongestionAlgorithm {
             cfg.jitter_floor_ms(copa_jitter_ms).tradeoff(copa_tradeoff);
             Arc::new(cfg) as Arc<dyn ControllerFactory + Send + Sync + 'static>
         };
+        let v5 = |mut cfg: congestion::CopaAutoV5Config| {
+            cfg.jitter_floor_ms(copa_jitter_ms).tradeoff(copa_tradeoff);
+            Arc::new(cfg) as Arc<dyn ControllerFactory + Send + Sync + 'static>
+        };
         match self {
             Self::Cubic => Arc::new(congestion::CubicConfig::default()),
             Self::Bbr1 => Arc::new(congestion::Bbr1Config::default()),
@@ -282,6 +290,8 @@ impl CongestionAlgorithm {
             Self::CopaAutoV3bNc => v3(congestion::CopaAutoV3Config::copa_auto_v3b_nc()),
             Self::CopaAutoV4 => v4(congestion::CopaAutoV4Config::default()),
             Self::CopaAutoV4Nc => v4(congestion::CopaAutoV4Config::copa_auto_v4_nc()),
+            Self::CopaAutoV5 => v5(congestion::CopaAutoV5Config::default()),
+            Self::CopaAutoV5Nc => v5(congestion::CopaAutoV5Config::copa_auto_v5_nc()),
         }
     }
 }
@@ -337,6 +347,8 @@ mod tests {
             "copa-auto-v3b-nc",
             "copa-auto-v4",
             "copa-auto-v4-nc",
+            "copa-auto-v5",
+            "copa-auto-v5-nc",
         ] {
             let opt = CommonOpt::try_parse_from(["perf", "--congestion", alg]).unwrap();
             opt.build_transport_config(

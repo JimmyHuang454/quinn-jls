@@ -176,7 +176,7 @@ pub struct Connection {
     /// Outgoing spin bit state
     spin: bool,
     /// Packet number spaces: initial, handshake, 1-RTT
-    spaces: [PacketSpace; 3],
+    spaces: [PacketSpace; SpaceId::VALUES.len()],
     /// Highest usable packet number space
     highest_space: SpaceId,
     /// 1-RTT keys used prior to a key update
@@ -204,6 +204,8 @@ pub struct Connection {
     /// Authenticated 1-RTT packets that arrived before the handshake completed, to be processed
     /// once it has
     early_1rtt: Vec<EarlyPacket>,
+    /// Packets that arrived before their keys, to be processed once those keys are available
+    undecryptable: Vec<UndecryptablePacket>,
     /// Why the connection was lost, if it has been
     error: Option<ConnectionError>,
     /// Identifies Data-space packet numbers to skip. Not used in earlier spaces.
@@ -245,6 +247,8 @@ pub struct Connection {
     local_cid_state: CidState,
     /// State of the unreliable datagram extension
     datagrams: DatagramState,
+    initial_fec: crate::fec::DirectionalConfig,
+    fec: Option<crate::fec::State>,
     /// Connection level statistics
     stats: ConnectionStats,
     /// QUIC version used for the connection.
@@ -256,6 +260,7 @@ impl Connection {
         let ConnectionArgs {
             endpoint_config,
             transport_config: config,
+            initial_fec,
             init_cid,
             loc_cid,
             rem_cid,
@@ -332,6 +337,7 @@ impl Connection {
             timers: TimerTable::default(),
             authentication_failures: 0,
             early_1rtt: Vec::new(),
+            undecryptable: Vec::new(),
             error: None,
             #[cfg(test)]
             packet_number_filter: match config.deterministic_packet_numbers {
@@ -364,6 +370,8 @@ impl Connection {
                 config.stream_receive_window,
             ),
             datagrams: DatagramState::default(),
+            initial_fec,
+            fec: None,
             config,
             rem_cids: CidQueue::new(rem_cid),
             rng,
@@ -390,7 +398,16 @@ impl Connection {
     /// - a call was made to `handle_timeout`
     #[must_use]
     pub fn poll_timeout(&self) -> Option<Instant> {
-        self.timers.next_timeout()
+        self.timers
+            .next_timeout()
+            .into_iter()
+            .chain(
+                self.fec
+                    .as_ref()
+                    .filter(|_| !self.state.is_closed())
+                    .and_then(|f| f.deadline()),
+            )
+            .min()
     }
 
     /// Returns application-facing events
@@ -470,9 +487,20 @@ impl Connection {
         buf: &mut Vec<u8>,
     ) -> Option<Transmit> {
         assert!(max_datagrams != 0);
-        let max_datagrams = match self.config.enable_segmentation_offload {
-            false => 1,
-            true => max_datagrams,
+        // Use the actual next packet number to check whether a queued repair still fits.
+        let pn = self.packet_number_filter.peek(&self.spaces[SpaceId::Data]);
+        let capacity = usize::from(self.path.current_mtu())
+            .saturating_sub(self.predict_1rtt_overhead(Some(pn)));
+        if let Some(fec) = &mut self.fec {
+            fec.reset_work();
+            fec.expire(now);
+            fec.discard_oversize(capacity);
+        }
+        self.datagrams().drop_oversized();
+        let max_datagrams = if self.config.enable_segmentation_offload {
+            max_datagrams
+        } else {
+            1
         };
         // `C.send_quantum` bounds one aggregate scheduled and transmitted together as a unit,
         // which for a GSO batch is its datagram count. Controllers that don't compute one leave
@@ -500,7 +528,7 @@ impl Connection {
         }
 
         // If we need to send a probe, make sure we have something to send.
-        for space in SpaceId::iter() {
+        for space in SpaceId::VALUES {
             if space != SpaceId::Data {
                 self.spaces[space].maybe_queue_probe(false, false, &self.streams);
                 continue;
@@ -566,12 +594,10 @@ impl Connection {
         let mut cwnd_blocked = false;
 
         // Iterate over all spaces and find data to send
-        let mut space_idx = 0;
-        let spaces = [SpaceId::Initial, SpaceId::Handshake, SpaceId::Data];
-        // This loop will potentially spend multiple iterations in the same `SpaceId`,
-        // so we cannot trivially rewrite it to take advantage of `SpaceId::iter()`.
-        while space_idx < spaces.len() {
-            let space_id = spaces[space_idx];
+        // This loop will potentially spend multiple iterations in the same `SpaceId`, so we use a
+        // peekable iterator and advance it explicitly
+        let mut space_ids = SpaceId::VALUES.into_iter().peekable();
+        while let Some(&space_id) = space_ids.peek() {
             // Number of bytes available for frames if this is a 1-RTT packet. We're guaranteed to
             // be able to send an individual frame at least this large in the next 1-RTT
             // packet. This could be generalized to support every space, but it's only needed to
@@ -585,7 +611,7 @@ impl Connection {
             // Is there data or a close message to send in this space?
             let can_send = self.space_can_send(space_id, frame_space_1rtt);
             if can_send.is_empty() && (!close || self.spaces[space_id].crypto.is_none()) {
-                space_idx += 1;
+                space_ids.next();
                 continue;
             }
 
@@ -657,7 +683,7 @@ impl Connection {
 
                     let bytes_to_send = segment_size as u64 + untracked_bytes;
                     if self.path.in_flight.bytes + bytes_to_send > self.path.congestion.window() {
-                        space_idx += 1;
+                        space_ids.next();
                         send_blocked = true;
                         cwnd_blocked = true;
                         // We continue instead of breaking here in order to avoid
@@ -897,7 +923,7 @@ impl Connection {
                     // Send a close frame in every possible space for robustness, per RFC9000
                     // "Immediate Close during the Handshake". Don't bother trying to send anything
                     // else.
-                    space_idx += 1;
+                    space_ids.next();
                     continue;
                 }
             }
@@ -963,7 +989,7 @@ impl Connection {
             // Keep information about the packet around until it gets finalized
             sent_frames = Some(sent);
 
-            // Don't increment space_idx.
+            // Don't advance space_ids.
             // We stay in the current space and check if there is more data to send.
         }
 
@@ -1150,6 +1176,9 @@ impl Connection {
         let mut can_send = self.spaces[space_id].can_send(&self.streams);
         if space_id == SpaceId::Data {
             can_send.other |= self.can_send_1rtt(frame_space_1rtt);
+            can_send.acks |= frame_space_1rtt >= frame::REPAIR_ACK_SIZE
+                && self.spaces[SpaceId::Data].crypto.is_some()
+                && self.fec.as_ref().is_some_and(|f| f.has_ack());
         }
         can_send
     }
@@ -1179,8 +1208,20 @@ impl Connection {
     /// (including application `Event`s, `EndpointEvent`s and outgoing datagrams) that should be
     /// extracted through the relevant methods.
     pub fn handle_event(&mut self, event: ConnectionEvent) {
+        if let Some(fec) = &mut self.fec {
+            fec.reset_work();
+        }
         use ConnectionEventInner::*;
         match event.0 {
+            CidsExhausted(now) => {
+                if !self.state.is_closed() {
+                    self.error = Some(ConnectionError::CidsExhausted);
+                    self.close_inner(
+                        now,
+                        TransportError::INTERNAL_ERROR("connection ID allocation exhausted").into(),
+                    );
+                }
+            }
             Datagram(DatagramConnectionEvent {
                 now,
                 remote,
@@ -1251,6 +1292,10 @@ impl Connection {
     /// `Instant` that was output by `poll_timeout`; however spurious extra calls will simply
     /// no-op and therefore are safe.
     pub fn handle_timeout(&mut self, now: Instant) {
+        if let Some(fec) = &mut self.fec {
+            fec.reset_work();
+            fec.expire(now);
+        }
         for &timer in &Timer::VALUES {
             if !self.timers.is_expired(timer, now) {
                 continue;
@@ -1350,9 +1395,60 @@ impl Connection {
         Datagrams { conn: self }
     }
 
+    /// Arm this connection to receive ShadowQUIC FEC. The application must call this
+    /// before signaling readiness to the peer. Only established 1-RTT is supported. The receive
+    /// parameters are independent of the local transmit parameters. Source and repair frames
+    /// received before arming are ignored with a warning.
+    pub fn arm_fec_receive(&mut self, config: crate::FecConfig) -> Result<(), crate::FecError> {
+        self.configure_fec(crate::fec::DirectionalConfig {
+            rx: Some(config),
+            tx: None,
+        })
+    }
+
+    /// Enable ShadowQUIC FEC transmission after the application has confirmed
+    /// that the peer is ready to receive using the same Reed–Solomon parameters. The transmit
+    /// parameters are independent of the local receive parameters.
+    ///
+    /// After activation, call again with the same configuration except for the transmit repair
+    /// symbol count (see [`crate::FecConfig::with_repair_symbols`]). The new count applies when
+    /// sealing the current and subsequent blocks; already queued repairs are unchanged.
+    ///
+    /// Queued DATAGRAMs that exceed the new send limit are discarded.
+    pub fn enable_fec_transmit(&mut self, config: crate::FecConfig) -> Result<(), crate::FecError> {
+        self.configure_fec(crate::fec::DirectionalConfig {
+            tx: Some(config),
+            rx: None,
+        })
+    }
+
+    fn configure_fec(
+        &mut self,
+        config: crate::fec::DirectionalConfig,
+    ) -> Result<(), crate::FecError> {
+        if !self.state.is_established()
+            || self.spaces[SpaceId::Data].crypto.is_none()
+            || (self.crypto.is_jls_enabled() && self.crypto.is_jls() != Some(true))
+        {
+            return Err(crate::FecError::NotEstablished);
+        }
+        if let Some(fec) = &mut self.fec {
+            fec.config.merge(config)?;
+        } else {
+            self.fec = Some(crate::fec::State::new(config));
+        }
+        if config.tx.is_some() {
+            self.datagrams().drop_oversized();
+        }
+        Ok(())
+    }
+
     /// Returns connection statistics
     pub fn stats(&self) -> ConnectionStats {
         let mut stats = self.stats;
+        if let Some(fec) = &self.fec {
+            stats.fec = fec.stats;
+        }
         stats.path.rtt = self.path.rtt.get();
         stats.path.min_rtt = self.path.rtt.min();
         stats.path.cwnd = self.path.congestion.window();
@@ -1975,7 +2071,8 @@ impl Connection {
     }
 
     fn loss_time_and_space(&self) -> Option<(Instant, SpaceId)> {
-        SpaceId::iter()
+        SpaceId::VALUES
+            .into_iter()
             .filter_map(|id| Some((self.spaces[id].loss_time?, id)))
             .min_by_key(|&(time, _)| time)
     }
@@ -1994,7 +2091,7 @@ impl Connection {
         }
 
         let mut result = None;
-        for space in SpaceId::iter() {
+        for space in SpaceId::VALUES {
             if !self.spaces[space].has_in_flight() {
                 continue;
             }
@@ -2419,6 +2516,22 @@ impl Connection {
         ecn: Option<EcnCodepoint>,
         partial_decode: PartialDecode,
     ) {
+        // Keep packets that a reordered server flight brings ahead of their keys
+        if self.side.is_client()
+            && partial_decode
+                .space()
+                .is_some_and(|space| space > self.highest_space)
+            && self.undecryptable.len() < MAX_UNDECRYPTABLE_PACKETS
+        {
+            trace!("buffering packet that arrived before its keys");
+            self.undecryptable.push(UndecryptablePacket {
+                remote,
+                ecn,
+                packet: partial_decode,
+            });
+            return;
+        }
+
         if let Some(decoded) = packet_crypto::unprotect_header(
             partial_decode,
             &self.spaces,
@@ -2427,6 +2540,14 @@ impl Connection {
             self.peer_params.stateless_reset_token,
         ) {
             self.handle_packet(now, remote, ecn, decoded.packet, decoded.stateless_reset);
+        }
+
+        // The packet just handled may have brought keys
+        for early in mem::take(&mut self.undecryptable) {
+            match early.packet.space().cmp(&Some(self.highest_space)) {
+                cmp::Ordering::Greater => self.undecryptable.push(early),
+                _ => self.handle_decode(now, early.remote, early.ecn, early.packet),
+            }
         }
     }
 
@@ -2855,8 +2976,12 @@ impl Connection {
                     trace!("handshake confirmed");
                 }
 
-                self.events.push_back(Event::Connected);
                 self.state = State::Established;
+                let initial_fec = mem::take(&mut self.initial_fec);
+                if initial_fec.tx.is_some() || initial_fec.rx.is_some() {
+                    let _ = self.configure_fec(initial_fec);
+                }
+                self.events.push_back(Event::Connected);
                 trace!("established");
                 Ok(())
             }
@@ -3017,8 +3142,51 @@ impl Connection {
         let mut close = None;
         let payload_len = payload.len();
         let mut ack_eliciting = false;
+        let mut suppress_datagrams = false;
+        let mut recovered = None;
+        if let Some(fec) = &mut self.fec {
+            fec.expire(now);
+            fec.prune_recovered(self.spaces[SpaceId::Data].dedup.floor());
+        }
+        // On an armed receiver, discover the terminal SID before delivering any DATAGRAMs.
+        // The coded prefix includes controls that recovery must not replay.
+        let mut source_end = 0;
+        if !packet.header.is_0rtt()
+            && let Some(fec) = self.fec.as_mut().filter(|f| f.config.rx.is_some())
+        {
+            let mut scan = frame::Iter::new(payload.clone())?;
+            let mut offset = 0;
+            let mut only_padding = true;
+            let mut has_data = false;
+            while let Some((result, size)) = scan.next_with_size() {
+                let frame = result?;
+                match frame {
+                    Frame::SourceSymbolId(id) => {
+                        if !has_data {
+                            return Err(TransportError::FRAME_ENCODING_ERROR(
+                                "SID without protected data",
+                            ));
+                        }
+                        source_end = offset;
+                        (suppress_datagrams, recovered) =
+                            fec.source(now, number, id, payload.slice(..offset))?;
+                    }
+                    Frame::RepairSymbol(_) if !only_padding => {
+                        return Err(TransportError::FRAME_ENCODING_ERROR(
+                            "repair must be standalone",
+                        ));
+                    }
+                    Frame::Stream(_) | Frame::Datagram(_) => has_data = true,
+                    _ => {}
+                }
+                only_padding &= matches!(frame, Frame::Padding);
+                offset += size;
+            }
+        }
+        let mut offset = 0;
         let mut frames = frame::Iter::new(payload)?;
         while let Some((result, frame_size)) = frames.next_with_size() {
+            offset += frame_size;
             let frame = result?;
             let span = match frame {
                 Frame::Padding => continue,
@@ -3228,6 +3396,26 @@ impl Connection {
                     trace!("got new token");
                     token_store.insert(server_name, token);
                 }
+                Frame::SourceSymbolId(_) => {
+                    if source_end == 0 {
+                        warn!("ignoring SRC_SYMBOL_ID before receive-side FEC is enabled");
+                    }
+                }
+                Frame::RepairAck(block) => {
+                    let fec = self.fec.as_mut().ok_or_else(|| {
+                        TransportError::PROTOCOL_VIOLATION("inactive FEC feedback")
+                    })?;
+                    for stream in fec.ack(now, number, block)? {
+                        self.streams.received_ack_of(stream);
+                    }
+                }
+                Frame::RepairSymbol(symbol) => {
+                    if let Some(fec) = self.fec.as_mut().filter(|f| f.config.rx.is_some()) {
+                        recovered = fec.repair(now, number, symbol)?;
+                    } else {
+                        warn!("ignoring REPAIR_SYMBOL before receive-side FEC is enabled");
+                    }
+                }
                 Frame::Datagram(datagram) => {
                     // The transport parameter limits the encoded frame size, not its heap usage.
                     if self
@@ -3237,9 +3425,10 @@ impl Connection {
                     {
                         return Err(TransportError::PROTOCOL_VIOLATION("oversized datagram"));
                     }
-                    if self
-                        .datagrams
-                        .received(datagram, &self.config.datagram_receive_buffer_size)?
+                    if (!suppress_datagrams || offset > source_end)
+                        && self
+                            .datagrams
+                            .received(datagram, &self.config.datagram_receive_buffer_size)?
                     {
                         self.events.push_back(Event::DatagramReceived);
                     }
@@ -3284,6 +3473,16 @@ impl Connection {
                     trace!("handshake confirmed");
                 }
             }
+        }
+
+        if let Some(recovered) = recovered {
+            for payload in &recovered.payloads {
+                frame::validate_recovered(payload.clone())?;
+            }
+            for payload in recovered.payloads {
+                self.process_recovered_payload(payload)?;
+            }
+            self.fec.as_mut().unwrap().queue_ack(now, recovered.block);
         }
 
         let space = &mut self.spaces[SpaceId::Data];
@@ -3429,11 +3628,39 @@ impl Connection {
         pn: u64,
     ) -> SentFrames {
         let mut sent = SentFrames::default();
+        let is_1rtt = space_id == SpaceId::Data && self.spaces[space_id].crypto.is_some();
+        // Repairs are standalone and use the same packet builder and congestion accounting.
+        let largest_peer_pn = self.spaces[SpaceId::Data].rx_packet;
+        if is_1rtt
+            && let Some(repair) = self
+                .fec
+                .as_mut()
+                .and_then(|f| f.pop_repair(max_size.saturating_sub(buf.len()), largest_peer_pn))
+        {
+            repair.encode(buf);
+            self.stats.frame_tx.repair_symbol += 1;
+            sent.non_retransmits = true;
+            return sent;
+        }
+        let reserve = if is_1rtt {
+            self.fec_source_reserve()
+        } else {
+            0
+        };
+        let max_size = max_size.saturating_sub(reserve);
+        let mut new_stream_data = false;
+        let pre_payload_len = buf.len();
+        if is_1rtt
+            && buf.len() + frame::REPAIR_ACK_SIZE <= max_size
+            && let Some(block) = self.fec.as_mut().and_then(|f| f.pop_ack())
+        {
+            frame::encode_repair_ack(buf, block);
+            self.stats.frame_tx.repair_ack += 1;
+            sent.non_retransmits = true;
+        }
         let space = &mut self.spaces[space_id];
         let is_0rtt = space_id == SpaceId::Data && space.crypto.is_none();
         space.pending_acks.maybe_ack_non_eliciting();
-
-        let pre_payload_len = buf.len();
 
         // HANDSHAKE_DONE
         if !is_0rtt && mem::replace(&mut space.pending.handshake_done, false) {
@@ -3677,9 +3904,12 @@ impl Connection {
 
         // STREAM
         if space_id == SpaceId::Data {
-            sent.stream_frames =
-                self.streams
-                    .write_stream_frames(buf, max_size, self.config.send_fairness);
+            (sent.stream_frames, new_stream_data) = self.streams.write_stream_frames_fec(
+                buf,
+                max_size,
+                self.config.send_fairness,
+                reserve != 0,
+            );
             self.stats.frame_tx.stream += sent.stream_frames.len() as u64;
         }
 
@@ -3704,7 +3934,60 @@ impl Connection {
             );
         }
 
+        sent.fec_source = reserve != 0 && (sent_datagrams || new_stream_data);
         sent
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_path_mtu(&mut self, mtu: u16) {
+        self.path.mtud.reset(mtu, self.config.min_mtu);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_next_packet_number(&mut self, number: u64) {
+        self.spaces[SpaceId::Data].next_packet_number = number;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_recovered_payload(&mut self, payload: Bytes) -> Result<(), TransportError> {
+        self.process_recovered_payload(payload)
+    }
+
+    /// Deliver reconstructed application frames without processing a network packet.
+    fn process_recovered_payload(&mut self, payload: Bytes) -> Result<(), TransportError> {
+        let len = payload.len();
+        let mut frames = frame::Iter::new(payload)?;
+        while let Some((result, size)) = frames.next_with_size() {
+            match result? {
+                Frame::Stream(frame) => {
+                    if self.streams.received(frame, len)?.should_transmit() {
+                        self.spaces[SpaceId::Data].pending.max_data = true;
+                    }
+                }
+                Frame::Datagram(frame) => {
+                    if self
+                        .config
+                        .datagram_receive_buffer_size
+                        .is_some_and(|w| size > w.min(u16::MAX.into()))
+                    {
+                        return Err(TransportError::PROTOCOL_VIOLATION(
+                            "oversized recovered datagram",
+                        ));
+                    }
+                    if self
+                        .datagrams
+                        .received(frame, &self.config.datagram_receive_buffer_size)?
+                    {
+                        self.events.push_back(Event::DatagramReceived);
+                    }
+                }
+                // Including ACK, ECN, path, crypto, and FEC frames: never replay control effects.
+                _ => {}
+            }
+        }
+        self.streams
+            .queue_max_stream_id(&mut self.spaces[SpaceId::Data].pending);
+        Ok(())
     }
 
     /// Tries to write pending ACKs into a buffer if there is enough space.
@@ -3989,6 +4272,10 @@ impl Connection {
         self.path.current_mtu()
     }
 
+    fn fec_source_reserve(&self) -> usize {
+        self.fec.as_ref().map_or(0, |f| f.reserve())
+    }
+
     /// Whether we have 1-RTT data to send
     ///
     /// See also `self.space(SpaceId::Data).can_send()`
@@ -4000,7 +4287,12 @@ impl Connection {
                 .as_ref()
                 .is_some_and(|(_, x)| x.challenge_pending)
             || !self.path_responses.is_empty()
-            || self.datagrams.outgoing.can_send_1rtt(max_size)
+            || self
+                .datagrams
+                .outgoing
+                .can_send_1rtt(max_size.saturating_sub(self.fec_source_reserve()))
+            || (self.spaces[SpaceId::Data].crypto.is_some()
+                && self.fec.as_ref().is_some_and(|f| f.has_repair(max_size)))
     }
 
     /// Update counters to account for a packet becoming acknowledged, lost, or abandoned
@@ -4146,6 +4438,7 @@ impl From<SideArgs> for ConnectionSide {
 pub(crate) struct ConnectionArgs {
     pub(crate) endpoint_config: Arc<EndpointConfig>,
     pub(crate) transport_config: Arc<TransportConfig>,
+    pub(crate) initial_fec: crate::fec::DirectionalConfig,
     /// Destination CID of the first Initial packet sent by the client
     pub(crate) init_cid: ConnectionId,
     /// CID initially issued to the peer for addressing this connection
@@ -4227,7 +4520,7 @@ pub enum ConnectionError {
     /// The local application closed the connection
     #[error("closed")]
     LocallyClosed,
-    /// The connection could not be created because not enough of the CID space is available
+    /// The connection could not be created or continued because no new CID could be allocated
     ///
     /// Try using longer connection IDs.
     #[error("CIDs exhausted")]
@@ -4373,11 +4666,21 @@ fn get_max_ack_delay(params: &TransportParameters) -> Duration {
     Duration::from_micros(params.max_ack_delay.0 * 1000)
 }
 
+/// A packet received before the keys of its packet number space were available
+struct UndecryptablePacket {
+    remote: SocketAddr,
+    ecn: Option<EcnCodepoint>,
+    packet: PartialDecode,
+}
+
 // Prevents overflow and improves behavior in extreme circumstances
 const MAX_BACKOFF_EXPONENT: u32 = 16;
 
 /// Maximum number of 1-RTT packets buffered while the handshake completes
 const MAX_EARLY_1RTT_PACKETS: usize = 16;
+
+/// Maximum number of packets buffered until the keys of their packet number space are available
+const MAX_UNDECRYPTABLE_PACKETS: usize = 4;
 
 /// An authenticated 1-RTT packet received before the handshake completed
 struct EarlyPacket {
@@ -4417,6 +4720,7 @@ struct SentFrames {
     /// Whether the packet contains non-retransmittable frames (like datagrams)
     non_retransmits: bool,
     requires_padding: bool,
+    fec_source: bool,
 }
 
 impl SentFrames {

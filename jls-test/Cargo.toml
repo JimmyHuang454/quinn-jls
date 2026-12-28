@@ -17,7 +17,6 @@ rcgen = { workspace = true }
 rustls = { workspace = true, features = ["logging"]}
 rustls-pemfile = { workspace = true }
 serde = { workspace = true, optional = true  }
-serde_json = { workspace = true, optional = true }
 socket2 = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "signal", "net"] }
 tracing = { workspace = true }

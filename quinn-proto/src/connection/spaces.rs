@@ -273,14 +273,14 @@ impl PacketSpace {
     }
 }
 
-impl Index<SpaceId> for [PacketSpace; 3] {
+impl Index<SpaceId> for [PacketSpace; SpaceId::VALUES.len()] {
     type Output = PacketSpace;
     fn index(&self, space: SpaceId) -> &PacketSpace {
         &self.as_ref()[space as usize]
     }
 }
 
-impl IndexMut<SpaceId> for [PacketSpace; 3] {
+impl IndexMut<SpaceId> for [PacketSpace; SpaceId::VALUES.len()] {
     fn index_mut(&mut self, space: SpaceId) -> &mut PacketSpace {
         &mut self.as_mut()[space as usize]
     }
@@ -500,6 +500,11 @@ impl Dedup {
     /// Highest packet number authenticated.
     fn highest(&self) -> u64 {
         self.next - 1
+    }
+
+    /// Packet numbers below this point can no longer pass deduplication.
+    pub(super) fn floor(&self) -> u64 {
+        self.next.saturating_sub(WINDOW_SIZE)
     }
 
     /// Record a newly authenticated packet number.

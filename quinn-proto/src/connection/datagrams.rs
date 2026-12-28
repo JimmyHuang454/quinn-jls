@@ -5,10 +5,7 @@ use thiserror::Error;
 use tracing::{debug, trace};
 
 use super::{Connection, Event};
-use crate::{
-    TransportError,
-    frame::{Datagram, FrameStruct},
-};
+use crate::{TransportError, VarInt, frame::Datagram};
 
 /// API to control datagram traffic
 pub struct Datagrams<'a> {
@@ -52,7 +49,7 @@ impl Datagrams<'_> {
         Ok(())
     }
 
-    /// Discard queued datagrams that no longer fit the active path, waking blocked senders.
+    /// Discard queued datagrams that no longer fit the send limit, waking blocked senders.
     pub(super) fn drop_oversized(&mut self) {
         let Some(max_datagram_size) = self.max_size() else {
             return;
@@ -75,21 +72,21 @@ impl Datagrams<'_> {
     /// estimate. The peer can also enforce an arbitrarily small fixed limit, but if the peer's
     /// limit is large this is guaranteed to be a little over a kilobyte at minimum.
     ///
-    /// Not necessarily the maximum size of received datagrams.
+    /// The limit reserves space for FEC when transmission is enabled. It does not describe
+    /// the maximum size of received datagrams.
     pub fn max_size(&self) -> Option<usize> {
         // We use the conservative overhead bound for any packet number, reducing the budget by at
         // most 3 bytes, so that PN size fluctuations don't cause users sending maximum-size
         // datagrams to suffer avoidable packet loss.
-        let max_size = self.conn.path.current_mtu() as usize
-            - self.conn.predict_1rtt_overhead(None)
-            - Datagram::SIZE_BOUND;
-        let limit = self
-            .conn
-            .peer_params
-            .max_datagram_frame_size?
-            .into_inner()
-            .saturating_sub(Datagram::SIZE_BOUND as u64);
-        Some(limit.min(max_size as u64) as usize)
+        let path_budget = usize::from(self.conn.path.current_mtu())
+            .saturating_sub(self.conn.predict_1rtt_overhead(None) + self.conn.fec_source_reserve())
+            as u64;
+        let peer_budget = self.conn.peer_params.max_datagram_frame_size?.into_inner();
+        let budget = peer_budget.min(path_budget);
+        if budget < 2 {
+            return None;
+        }
+        Some(budget.saturating_sub(1 + VarInt(path_budget).size() as u64) as usize)
     }
 
     /// Receive an unreliable, unordered datagram

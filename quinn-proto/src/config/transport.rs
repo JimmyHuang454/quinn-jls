@@ -42,6 +42,8 @@ pub struct TransportConfig {
     pub(crate) pad_to_mtu: bool,
     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
     pub(crate) max_outgoing_bytes_per_second: Option<u64>,
+    #[cfg(any(test, feature = "__test-fec"))]
+    pub(crate) fec_packet_observer: Option<Arc<dyn Fn(&[u8], bool, bool) + Send + Sync>>,
 
     pub(crate) persistent_congestion_threshold: u32,
     pub(crate) keep_alive_interval: Option<Duration>,
@@ -60,6 +62,17 @@ pub struct TransportConfig {
 }
 
 impl TransportConfig {
+    /// Private test instrumentation: encrypted packet identity and plaintext source/repair classification.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "__test-fec"))]
+    pub fn fec_packet_observer(
+        &mut self,
+        observer: Arc<dyn Fn(&[u8], bool, bool) + Send + Sync>,
+    ) -> &mut Self {
+        self.fec_packet_observer = Some(observer);
+        self
+    }
+
     /// Maximum number of incoming bidirectional streams that may be open concurrently
     ///
     /// Must be nonzero for the peer to open any bidirectional streams.
@@ -397,6 +410,8 @@ impl Default for TransportConfig {
             pad_to_mtu: false,
             ack_frequency_config: None,
             max_outgoing_bytes_per_second: None,
+            #[cfg(any(test, feature = "__test-fec"))]
+            fec_packet_observer: None,
 
             persistent_congestion_threshold: 3,
             keep_alive_interval: None,
@@ -435,6 +450,8 @@ impl fmt::Debug for TransportConfig {
             pad_to_mtu,
             ack_frequency_config,
             max_outgoing_bytes_per_second,
+            #[cfg(any(test, feature = "__test-fec"))]
+                fec_packet_observer: _,
             persistent_congestion_threshold,
             keep_alive_interval,
             crypto_buffer_size,
@@ -546,9 +563,10 @@ impl AckFrequencyConfig {
     /// immediately acknowledges any packets that are received out of order (this is also the
     /// behavior when the extension is disabled).
     ///
-    /// It is recommended to set this value to [`TransportConfig::packet_threshold`] minus one.
-    /// Since the default value for [`TransportConfig::packet_threshold`] is 3, this value defaults
-    /// to 2.
+    /// It is recommended to set this value to [`TransportConfig::packet_threshold`], as section 9
+    /// of the draft advises. A smaller value makes the peer send an immediate ACK before the lost
+    /// packet can be declared lost, and a larger value delays loss detection. Since the default
+    /// value for [`TransportConfig::packet_threshold`] is 3, this value defaults to 3.
     pub fn reordering_threshold(&mut self, value: VarInt) -> &mut Self {
         self.reordering_threshold = value;
         self
@@ -560,7 +578,7 @@ impl Default for AckFrequencyConfig {
         Self {
             ack_eliciting_threshold: VarInt(1),
             max_ack_delay: None,
-            reordering_threshold: VarInt(2),
+            reordering_threshold: VarInt(3),
         }
     }
 }

@@ -51,6 +51,7 @@ impl SendBuffer {
         let base_offset = self.offset - self.unacked_len as u64;
         range.start = base_offset.max(range.start);
         range.end = base_offset.max(range.end);
+        self.retransmits.remove(range.clone());
 
         if range.start == base_offset && self.acks.is_empty() {
             // Acknowledgements mostly arrive in order: skip the range set
@@ -121,6 +122,34 @@ impl SendBuffer {
         let result = self.unsent..end;
         self.unsent = end;
         (result, encode_length)
+    }
+
+    /// Transmit with explicit length and report whether the range was retransmitted.
+    pub(super) fn poll_transmit_fec(&mut self, mut max_len: usize) -> (Range<u64>, bool) {
+        debug_assert!(max_len > VarInt::MAX_SIZE);
+        let retransmit = self.retransmits.pop_min();
+        let retransmitted = retransmit.is_some();
+        let range = retransmit.unwrap_or(self.unsent..self.offset);
+        if range.start != 0 {
+            max_len -= VarInt(range.start).size();
+        }
+
+        let max_len = max_len as u64;
+        // Start with the smallest length field. Near a varint boundary, reducing the payload
+        // can also shrink the field, so test each candidate instead of reserving a fixed width.
+        let mut len = (range.end - range.start).min(max_len - 1);
+        while len + VarInt(len).size() as u64 > max_len {
+            len -= 1;
+        }
+        let end = range.start + len;
+        if retransmitted {
+            if end != range.end {
+                self.retransmits.insert(end..range.end);
+            }
+        } else {
+            self.unsent = end;
+        }
+        (range.start..end, retransmitted)
     }
 
     /// Returns data which is associated with a range
@@ -204,7 +233,18 @@ impl SendBuffer {
     /// Queue a range of sent but unacknowledged data to be retransmitted
     pub(super) fn retransmit(&mut self, range: Range<u64>) {
         debug_assert!(range.end <= self.unsent, "unsent data can't be lost");
-        self.retransmits.insert(range);
+        let mut start = range.start.max(self.offset - self.unacked_len as u64);
+        for acked in self
+            .acks
+            .starting_at(start)
+            .take_while(|acked| acked.start < range.end)
+        {
+            if start < acked.start {
+                self.retransmits.insert(start..acked.start);
+            }
+            start = start.max(acked.end);
+        }
+        self.retransmits.insert(start..range.end);
     }
 
     pub(super) fn retransmit_all_for_0rtt(&mut self) {
@@ -282,6 +322,37 @@ mod tests {
             buf.poll_transmit(58),
             (MSG.len() as u64..MSG.len() as u64, true)
         );
+    }
+
+    #[test]
+    fn fec_length_varint_boundaries() {
+        let data = Bytes::from(vec![0; 16_388]);
+        for (budget, expected) in [
+            (64, 63),
+            (65, 63),
+            (66, 64),
+            (16_385, 16_383),
+            (16_386, 16_383),
+            (16_387, 16_383),
+            (16_388, 16_384),
+        ] {
+            let mut buf = SendBuffer::new();
+            buf.write(data.clone());
+            assert_eq!(buf.poll_transmit_fec(budget), (0..expected, false));
+        }
+    }
+
+    #[test]
+    fn fec_length_counts_offset_and_preserves_retransmit_remainder() {
+        let mut buf = SendBuffer::new();
+        buf.write(Bytes::from_static(&[0; 150]));
+        assert_eq!(buf.poll_transmit_fec(140), (0..138, false));
+        buf.retransmit(64..138);
+        // Two bytes for offset 64 leave 65 bytes for length and payload.
+        assert_eq!(buf.poll_transmit_fec(67), (64..127, true));
+        assert_eq!(buf.poll_transmit_fec(14), (127..138, true));
+        assert_eq!(buf.poll_transmit_fec(15), (138..150, false));
+        assert_eq!(buf.poll_transmit_fec(9), (150..150, false));
     }
 
     #[test]
@@ -445,6 +516,23 @@ mod tests {
         assert_eq!(buf.poll_transmit(16), (0..8, true));
         buf.ack(0..8);
         assert_eq!(aggregate_unacked(&buf), &MSG[8..]);
+    }
+
+    #[test]
+    fn delivery_excludes_overlapping_retransmits() {
+        let mut buf = SendBuffer::new();
+        buf.write(Bytes::from_static(b"abcdefghijklmnop"));
+        assert_eq!(buf.poll_transmit(64).0, 0..16);
+        buf.retransmit(0..16);
+        buf.ack(3..7);
+        buf.ack(5..10);
+        buf.ack(0..2);
+        // The acknowledgments remove queued bytes and prevent later loss from restoring them.
+        assert_eq!(buf.poll_transmit(64).0, 2..3);
+        buf.retransmit(0..16);
+        assert_eq!(buf.poll_transmit(64).0, 2..3);
+        assert_eq!(buf.poll_transmit(64).0, 10..16);
+        assert!(!buf.has_unsent_data());
     }
 
     #[test]

@@ -25,6 +25,22 @@ use crate::{Accepting, Duration, Instant};
 
 pub(super) const DEFAULT_MTU: usize = 1452;
 
+pub(super) type FecCapture = Arc<Mutex<Vec<(Bytes, bool, bool)>>>;
+
+/// Record encrypted identity after classifying plaintext, never inspect ciphertext for frames.
+pub(super) fn capture_fec(config: &mut TransportConfig) -> FecCapture {
+    let packets = Arc::new(Mutex::new(Vec::new()));
+    let captured = packets.clone();
+    config.fec_packet_observer(Arc::new(move |data, source, repair| {
+        if source || repair {
+            let mut packets = captured.lock().unwrap();
+            assert!(packets.len() < 1024, "test capture bound exceeded");
+            packets.push((Bytes::copy_from_slice(data), source, repair));
+        }
+    }));
+    packets
+}
+
 pub(super) struct Pair {
     pub(super) server: TestEndpoint,
     pub(super) client: TestEndpoint,
@@ -407,6 +423,20 @@ impl TestEndpoint {
                     }
                     DatagramEvent::JlsUpstreamMigrate(_t) => {}
                 }
+            }
+        }
+    }
+
+    pub(super) fn discard_connection_events(&mut self, ch: ConnectionHandle) {
+        self.conn_events.remove(&ch);
+    }
+
+    /// Dispatch received packets without polling transmit or firing timers.
+    pub(super) fn deliver_connection_events(&mut self, ch: ConnectionHandle) {
+        if let Some(events) = self.conn_events.remove(&ch) {
+            let conn = self.connections.get_mut(&ch).unwrap();
+            for event in events {
+                conn.handle_event(event);
             }
         }
     }

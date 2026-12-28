@@ -474,11 +474,18 @@ impl TransportParameters {
                     }
                     params.max_datagram_frame_size = Some(r.get()?);
                 }
-                TransportParameterId::GreaseQuicBit => match len {
-                    0 => params.grease_quic_bit = true,
-                    _ => return Err(Error::Malformed),
-                },
-                TransportParameterId::MinAckDelayDraft07 => params.min_ack_delay = Some(r.get()?),
+                TransportParameterId::GreaseQuicBit => {
+                    if len != 0 || params.grease_quic_bit {
+                        return Err(Error::Malformed);
+                    }
+                    params.grease_quic_bit = true;
+                }
+                TransportParameterId::MinAckDelayDraft07 => {
+                    if params.min_ack_delay.is_some() {
+                        return Err(Error::Malformed);
+                    }
+                    params.min_ack_delay = Some(r.get()?);
+                }
                 _ => {
                     macro_rules! parse {
                         {$($(#[$doc:meta])* $name:ident ($id:ident) = $default:expr,)*} => {
@@ -734,6 +741,18 @@ mod test {
     use super::*;
 
     #[test]
+    fn legacy_fec_parameters_are_ignored_and_not_emitted() {
+        use hex_literal::hex;
+        let encoded = hex!("80fece01 03 02 08 0b 80fecd02 02 01 0b 80fecb02 01 04");
+        let params = TransportParameters::read(Side::Server, &mut &encoded[..]).unwrap();
+        let mut out = Vec::new();
+        params.write(&mut out);
+        for id in [hex!("80fece01"), hex!("80fecd02"), hex!("80fecb02")] {
+            assert!(!out.windows(id.len()).any(|w| w == id));
+        }
+    }
+
+    #[test]
     fn coding() {
         let mut buf = Vec::new();
         let params = TransportParameters {
@@ -940,5 +959,33 @@ mod test {
         };
         high_limit.validate_resumption_from(&low_limit).unwrap();
         low_limit.validate_resumption_from(&high_limit).unwrap_err();
+    }
+
+    #[test]
+    fn read_duplicate_grease_quic_bit() {
+        let mut buf = Vec::new();
+        buf.write_var(TransportParameterId::GreaseQuicBit as u64);
+        buf.write_var(0);
+        buf.write_var(TransportParameterId::GreaseQuicBit as u64);
+        buf.write_var(0);
+        assert_eq!(
+            TransportParameters::read(Side::Server, &mut buf.as_slice()),
+            Err(Error::Malformed)
+        );
+    }
+
+    #[test]
+    fn read_duplicate_min_ack_delay() {
+        let mut buf = Vec::new();
+        buf.write_var(TransportParameterId::MinAckDelayDraft07 as u64);
+        buf.write_var(1);
+        buf.write(VarInt::from_u32(1));
+        buf.write_var(TransportParameterId::MinAckDelayDraft07 as u64);
+        buf.write_var(1);
+        buf.write(VarInt::from_u32(2));
+        assert_eq!(
+            TransportParameters::read(Side::Server, &mut buf.as_slice()),
+            Err(Error::Malformed)
+        );
     }
 }

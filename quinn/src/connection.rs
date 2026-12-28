@@ -584,7 +584,8 @@ impl Connection {
     /// estimate. The peer can also enforce an arbitrarily small fixed limit, but if the peer's
     /// limit is large this is guaranteed to be a little over a kilobyte at minimum.
     ///
-    /// Not necessarily the maximum size of received datagrams.
+    /// The limit reserves space for FEC when transmission is enabled. It does not describe
+    /// the maximum size of received datagrams.
     ///
     /// [`send_datagram()`]: Connection::send_datagram
     pub fn max_datagram_size(&self) -> Option<usize> {
@@ -658,6 +659,33 @@ impl Connection {
     /// Minimum RTT seen on this path, ignoring ack delay
     pub fn min_rtt(&self) -> Duration {
         self.0.state.lock("min_rtt").inner.min_rtt()
+    }
+
+    /// Arm ShadowQUIC FEC reception before the application signals readiness to the peer.
+    /// The connection must have completed its 1-RTT handshake. The receive parameters are
+    /// independent of the local transmit parameters.
+    pub fn arm_fec_receive(&self, config: crate::FecConfig) -> Result<(), crate::FecError> {
+        self.0
+            .state
+            .lock("arm_fec_receive")
+            .inner
+            .arm_fec_receive(config)
+    }
+
+    /// Enable ShadowQUIC FEC transmission after the application confirms that the peer
+    /// has armed reception with the same Reed–Solomon parameters. The transmit parameters are
+    /// independent of the local receive parameters.
+    ///
+    /// After activation, call again with the same configuration except for the transmit repair
+    /// symbol count (see [`crate::FecConfig::with_repair_symbols`]). The new count applies when
+    /// sealing the current and subsequent blocks; already queued repairs are unchanged.
+    ///
+    /// Queued DATAGRAMs that exceed the new send limit are discarded.
+    pub fn enable_fec_transmit(&self, config: crate::FecConfig) -> Result<(), crate::FecError> {
+        let mut state = self.0.state.lock("enable_fec_transmit");
+        state.inner.enable_fec_transmit(config)?;
+        state.wake();
+        Ok(())
     }
 
     /// Returns connection statistics
@@ -742,6 +770,15 @@ impl Connection {
     /// fixed for the lifetime of the connection.
     pub fn stable_id(&self) -> usize {
         self.0.stable_id()
+    }
+
+    /// Ping the remote endpoint
+    ///
+    /// Causes an ACK-eliciting packet to be transmitted, which restarts the peer's idle timer.
+    pub fn ping(&self) {
+        let mut state = self.0.state.lock("ping");
+        state.inner.ping();
+        state.wake();
     }
 
     /// Update traffic keys spontaneously
